@@ -1,0 +1,235 @@
+import os
+import re
+import requests
+from bs4 import BeautifulSoup
+from ftplib import FTP
+from unlzw3 import unlzw
+import pandas as pd
+import numpy as np
+import georinex as gr
+
+# === CONFIG ===
+YEAR = "1998"
+DOY = "010"
+DOY_YEAR = f"{YEAR}/{DOY}"
+SAVE_DIR = r"C:\Users\pc\Desktop\rinex2"
+MAX_PAIRS = 1  # Number of obs/nav pairs to process
+OBS_OUTPUT_CSV = "rinex_observations.csv"
+NAV_OUTPUT_TXT = "ephemeris_output.txt"
+
+NAV_URL = f"http://garner.ucsd.edu/pub/nav/{DOY_YEAR}/"
+OBS_URL = f"http://garner.ucsd.edu/pub/rinex/{DOY_YEAR}/"
+
+BIAS_FTP_HOST = "ftp.aiub.unibe.ch"
+BIAS_FTP_DIR = f"/CODE/{YEAR}"
+BIAS_SAVE_DIR = os.path.join(SAVE_DIR, "bias")
+
+os.makedirs(SAVE_DIR, exist_ok=True)
+os.makedirs(BIAS_SAVE_DIR, exist_ok=True)
+
+# === HTTP UTILITIES ===
+
+def list_rinex_files(base_url):
+    try:
+        r = requests.get(base_url)
+        r.raise_for_status()
+        soup = BeautifulSoup(r.text, "html.parser")
+        return [a["href"] for a in soup.find_all("a", href=True) if a["href"].endswith(".Z")]
+    except Exception as e:
+        print(f"[ERROR] Listing failed for {base_url}: {e}")
+        return []
+
+def download_file(url, save_dir):
+    fname = url.split("/")[-1]
+    path = os.path.join(save_dir, fname)
+    if os.path.exists(path):
+        print(f"[Skip] {fname} already exists")
+        return False, path
+    try:
+        with requests.get(url, stream=True) as r:
+            r.raise_for_status()
+            with open(path, "wb") as f:
+                for chunk in r.iter_content(8192):
+                    f.write(chunk)
+        print(f"[OK] Downloaded {fname}")
+        return True, path
+    except Exception as e:
+        print(f"[ERROR] Downloading {fname}: {e}")
+        return False, path
+
+def decompress_z_file(z_path):
+    out_path = z_path[:-2]
+    if os.path.exists(out_path):
+        print(f"[Skip] Already decompressed: {os.path.basename(out_path)}")
+        return out_path
+    try:
+        with open(z_path, 'rb') as f:
+            data = unlzw(f.read())
+        with open(out_path, 'wb') as out:
+            out.write(data)
+        print(f"[Decompressed] {os.path.basename(out_path)}")
+        return out_path
+    except Exception as e:
+        print(f"[ERROR] Decompressing {z_path}: {e}")
+        return None
+
+def extract_prefix(fname):
+    return fname[:-3]  # remove .d.Z or .n.Z
+
+# === FTP for Bias Files ===
+
+def download_bias_files(year="1998"):
+    ftp = FTP(BIAS_FTP_HOST)
+    ftp.login()
+    try:
+        ftp.cwd(f"/CODE/{year}")
+        all_files = ftp.nlst()
+
+        for month in range(1, 13):
+            month_str = f"{int(year[-2:]):02d}{month:02d}"  # e.g., 9801 for Jan 1998
+            matched_files = [
+                f for f in all_files
+                if (month_str in f and f.endswith(".DCB.Z")
+                    and "RINEX.DCB.Z" not in f and "ALL.DCB.Z" not in f)
+            ]
+            if not matched_files:
+                print(f"[{month_str}] No bias files found.")
+                continue
+
+            for fname in matched_files:
+                local_path = os.path.join(BIAS_SAVE_DIR, fname)
+                if os.path.exists(local_path):
+                    print(f"[Skip] {fname} already exists.")
+                    continue
+                print(f"[Download] {fname}")
+                with open(local_path, "wb") as f:
+                    ftp.retrbinary(f"RETR {fname}", f.write)
+    except Exception as e:
+        print(f"[Error] Bias FTP failed: {e}")
+    finally:
+        ftp.quit()
+        print("✅ Bias file download complete.")
+
+# === NAVIGATION PARSER ===
+
+def format_satellite(sat_str):
+    m = re.search(r'(\d+)', sat_str)
+    if m:
+        sat_num = int(m.group(1))
+        if 1 <= sat_num <= 32:
+            return f'G{sat_num:02d}'.ljust(10)
+    return sat_str.ljust(10)
+
+def read_rinex2_nav(filepath):
+    with open(filepath, 'r') as f:
+        lines = f.readlines()
+    i = 0
+    while i < len(lines) and 'END OF HEADER' not in lines[i]:
+        i += 1
+    i += 1
+
+    ephemeris = []
+    while i + 7 < len(lines):
+        block = lines[i:i + 8]
+        sat_id = block[0][0:2].strip()
+        epoch = block[0][3:22].strip()
+        sv_data = []
+
+        for line in block:
+            sv_data.extend([
+                float(line[j:j + 19].replace('D', 'E').strip())
+                for j in range(22, 80, 19)
+                if line[j:j + 19].strip()
+            ])
+        ephemeris.append({
+            'Satellite': sat_id,
+            'Epoch': epoch,
+            'Param1': sv_data[0] if len(sv_data) > 0 else None,
+            'Param2': sv_data[1] if len(sv_data) > 1 else None,
+            'Param3': sv_data[2] if len(sv_data) > 2 else None
+        })
+        i += 8
+    return ephemeris
+
+# === OBSERVATION PARSER ===
+
+def parse_observation_file(filepath, output_csv):
+    target_observables = ['C1', 'L1', 'L2', 'P1', 'P2', 'D1', 'D2']
+    print(f"\n📂 Reading observation file: {filepath}")
+    obs = gr.load(filepath)
+    available_obs = list(obs.data_vars)
+    print(f"🛰 Available Observables: {available_obs}")
+
+    selected_obs = [o for o in target_observables if o in obs]
+    if not selected_obs:
+        print("⚠️ No matching observables found.")
+        return
+
+    print("🔄 Converting to DataFrame...")
+    df = obs[selected_obs].to_dataframe().reset_index()
+    df = df.dropna(subset=selected_obs, how='all')
+    df.rename(columns={'sv': 'Satellite', 'time': 'Epoch'}, inplace=True)
+    df[selected_obs] = df[selected_obs].round(3)
+    df = df[["Epoch", "Satellite"] + selected_obs]
+    df.reset_index(drop=True, inplace=True)
+    print(df.head())
+
+    df.to_csv(output_csv, index=False)
+    print(f"💾 Saved observations to: {output_csv}")
+
+# === MAIN ===
+
+def main():
+    print("🔍 Listing RINEX files…")
+    obs_files = list_rinex_files(OBS_URL)
+    nav_files = list_rinex_files(NAV_URL)
+
+    obs_files = [f for f in obs_files if f.endswith("d.Z")]
+    nav_files = [f for f in nav_files if f.endswith("n.Z")]
+
+    obs_pref = {extract_prefix(f) for f in obs_files}
+    nav_pref = {extract_prefix(f) for f in nav_files}
+    common = sorted(obs_pref & nav_pref)
+
+    if not common:
+        print("❌ No matching observation/navigation pairs.")
+        return
+
+    prefix = common[0]  # Only first match due to MAX_PAIRS = 1
+
+    obs_fname = next(f for f in obs_files if extract_prefix(f) == prefix)
+    nav_fname = next(f for f in nav_files if extract_prefix(f) == prefix)
+
+    downloaded_obs, obs_path_z = download_file(OBS_URL + obs_fname, SAVE_DIR)
+    downloaded_nav, nav_path_z = download_file(NAV_URL + nav_fname, SAVE_DIR)
+
+    obs_path = decompress_z_file(obs_path_z)
+    nav_path = decompress_z_file(nav_path_z)
+
+    if not (obs_path and nav_path):
+        print("❌ Could not prepare observation and nav files.")
+        return
+
+    # === Parse files
+    parse_observation_file(obs_path, os.path.join(SAVE_DIR, OBS_OUTPUT_CSV))
+
+    print(f"\n📄 Parsing navigation file: {nav_path}")
+    nav_data = read_rinex2_nav(nav_path)
+    nav_df = pd.DataFrame(nav_data)
+    nav_df['Satellite'] = nav_df['Satellite'].apply(format_satellite)
+
+    print("\n🛰️ Ephemeris preview:")
+    print(nav_df.head().to_string(index=False, col_space=15))
+
+    output_nav_txt = os.path.join(SAVE_DIR, NAV_OUTPUT_TXT)
+    with open(output_nav_txt, "w") as f:
+        f.write(nav_df.to_string(index=False, col_space=15))
+
+    print(f"💾 Saved navigation data to: {output_nav_txt}")
+
+    # === Download bias files
+    print("\n🌐 Starting bias file download...")
+    download_bias_files(YEAR)
+
+if __name__ == "__main__":
+    main()

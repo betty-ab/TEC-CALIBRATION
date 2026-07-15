@@ -1,0 +1,91 @@
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.ticker import MultipleLocator
+from matplotlib.dates import DateFormatter, HourLocator, MinuteLocator
+from datetime import datetime
+import os
+
+# --- FILE PATHS ---
+rinex_vtec_csv = r"C:/Users/pc/Desktop/rinex_observations_algo_withnnnn_elevation_withDCB_withVTEC.csv"
+cmn_file = r"C:/Users/pc/Desktop/gupi_run/algo010-1998-01-10.Cmn"
+output_plot_overlay = r"C:/Users/pc/Desktop/VTEC_overlay.png"
+station_name = "ALGO"
+
+# --- MJD reference ---
+MJD_BASE = datetime(1858, 11, 17)
+
+# ================================
+# 1) Load RINEX-derived VTEC
+# ================================
+df_rinex = pd.read_csv(rinex_vtec_csv, parse_dates=["Epoch"])
+df_rinex = df_rinex[df_rinex["Elevation_deg"] >= 20]   # elevation mask
+
+# Remove negative VTEC values for blue line only
+df_rinex = df_rinex[df_rinex["VTEC"] >= 0]
+
+# Average over satellites
+df_avg_rinex = df_rinex.groupby("Epoch")["VTEC"].mean().reset_index()
+
+# ================================
+# 2) Load GUPI .Cmn VTEC
+# ================================
+if not os.path.exists(cmn_file):
+    raise FileNotFoundError(f"❌ File not found: {cmn_file}")
+
+df_cmn = pd.read_csv(cmn_file, sep=r'\s+', skiprows=3)
+
+if not {'MJdatet','Time','Vtec','PRN'}.issubset(df_cmn.columns):
+    raise ValueError("Missing required columns in CMN file.")
+
+# Convert Epoch
+mjd_has_fraction = (df_cmn['MJdatet'] % 1 != 0).any()
+if mjd_has_fraction:
+    df_cmn['Epoch'] = pd.to_datetime(df_cmn['MJdatet'], unit='D', origin=MJD_BASE)
+else:
+    df_cmn['Epoch'] = pd.to_datetime(df_cmn['MJdatet'].astype(int), unit='D', origin=MJD_BASE)
+    df_cmn['Epoch'] = df_cmn['Epoch'] + pd.to_timedelta(df_cmn['Time'], unit='h')
+
+df_cmn['Vtec'] = pd.to_numeric(df_cmn['Vtec'], errors='coerce')
+df_cmn['PRN']  = pd.to_numeric(df_cmn['PRN'], errors='coerce')
+df_cmn.dropna(subset=['Vtec','PRN'], inplace=True)
+
+# Average across satellites
+df_avg_cmn = df_cmn.groupby('Epoch')['Vtec'].mean().reset_index()
+
+# ================================
+# 3) Overlay Plot
+# ================================
+plt.figure(figsize=(12, 6))
+ax = plt.gca()
+
+# Plot RINEX-derived VTEC as blue dashed line
+plt.plot(df_avg_rinex['Epoch'], df_avg_rinex['VTEC'], 
+         color='blue', linewidth=2, linestyle='--', label="RINEX-derived VTEC (with DCB)")
+
+# Plot CMN VTEC as red dashed line (smoothed)
+smoothed_cmn = df_avg_cmn['Vtec'].rolling(window=10, min_periods=1).mean()
+plt.plot(df_avg_cmn['Epoch'], smoothed_cmn, 
+         color='red', linewidth=2, linestyle='--', label="GUPI .Cmn VTEC")
+
+# --- Axis formatting ---
+ax.set_ylim(-25, 75)
+ax.yaxis.set_major_locator(MultipleLocator(25))
+ax.tick_params(axis='y', colors='black')
+ax.spines['left'].set_color('black')
+
+ax.xaxis.set_major_formatter(DateFormatter('%H:%M'))
+ax.xaxis.set_major_locator(HourLocator(interval=2))
+ax.xaxis.set_minor_locator(MinuteLocator(interval=30))
+
+# --- Labels and Title ---
+plt.title(f'Overlay VTEC Time Series for {station_name} (UTC)', fontsize=16)
+plt.xlabel('Time (UTC)', fontsize=12)
+plt.ylabel('VTEC (TECU)', fontsize=12)
+plt.grid(True, which='both', linestyle='--', linewidth=0.5)
+plt.legend()
+plt.tight_layout()
+
+# Save
+plt.savefig(output_plot_overlay, dpi=300)
+plt.show()
+print(f"📊 Overlay plot saved successfully → {output_plot_overlay}")

@@ -1,0 +1,351 @@
+import georinex as gr
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import os
+from matplotlib.ticker import MultipleLocator
+from ftplib import FTP
+from unlzw3 import unlzw
+import re
+from datetime import datetime
+
+# ----------------------------
+# FILE PATHS
+# ----------------------------
+OBS_FILE = r"C:/Users/pc/Desktop/rinex/algo0100.98o"
+NAV_FILE = r"C:/Users/pc/Desktop/rinex/algo0100.98n"
+OUT_TEC_CSV  = r"C:/Users/pc/Desktop/rinex_observations_algo_withnnnn_elevation.csv"
+OUT_PLOT     = r"C:/Users/pc/Desktop/rinex_TECp_minus_mediansssss_dots.png"
+
+# ----------------------------
+FTP_HOST = "ftp.aiub.unibe.ch"
+FTP_DIR = "/CODE/1998"
+SAVE_DIR = r"C:\Users\pc\Desktop\CODE_bias"
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+# ----------------------------
+# LOAD DATA
+# ----------------------------
+print(f"📂 Reading Obs: {OBS_FILE}")
+obs = gr.load(OBS_FILE)
+print(f"📂 Reading Nav: {NAV_FILE}")
+nav = gr.load(NAV_FILE)
+
+available_obs = list(obs.data_vars)
+print("🛰 Available Obs Types:", available_obs)
+
+# ----------------------------
+# TECp CALCULATION
+# ----------------------------
+lambda_L1 = 0.190293672798
+lambda_L2 = 0.244210213424
+target_obs = ['L1', 'L2', 'P1', 'P2', 'C1']
+
+if not {'L1','L2'}.issubset(available_obs):
+    raise ValueError("⚠️ Missing L1 or L2")
+
+obs_dict = {o: obs[o].values for o in target_obs if o in available_obs}
+time_vals = obs.time.values
+sat_vals  = obs.sv.values
+
+L1_m = obs_dict['L1'] * lambda_L1
+L2_m = obs_dict['L2'] * lambda_L2
+TECp_all = 9.52 * (L1_m - L2_m)
+
+records = []
+for i, t in enumerate(time_vals):
+    for j, sv in enumerate(sat_vals):
+        if np.isnan(obs_dict['L1'][i, j]) or np.isnan(obs_dict['L2'][i, j]):
+            continue
+        rec = {"Epoch": pd.to_datetime(t), "Satellite": sv}
+        for o in obs_dict:
+            val = obs_dict[o][i, j]
+            if not np.isnan(val):
+                rec[o] = val
+        rec["TECp"] = TECp_all[i, j]
+        records.append(rec)
+
+df_tec = pd.DataFrame.from_records(records).sort_values(["Satellite","Epoch"]).reset_index(drop=True)
+median_map = df_tec.groupby("Satellite")["TECp"].median().to_dict()
+df_tec["Median_TECp"] = df_tec["Satellite"].map(median_map)
+df_tec["TECp_minus_median"] = df_tec["TECp"] - df_tec["Median_TECp"]
+
+# ----------------------------
+# ELEVATION ANGLES
+# ----------------------------
+rx_ecef = np.array(obs.attrs["position"], dtype=float)
+lat_deg, lon_deg, rx_h = obs.attrs["position_geodetic"]
+lat, lon = np.radians(float(lat_deg)), np.radians(float(lon_deg))
+
+MU = 3.986005e14
+OMEGA_E = 7.2921151467e-5
+
+def ecef_to_enu_vector(rx_ecef, sat_ecef, lat, lon):
+    dx, dy, dz = sat_ecef - rx_ecef
+    slat, clat = np.sin(lat), np.cos(lat)
+    slon, clon = np.sin(lon), np.cos(lon)
+    R = np.array([[-slon, clon, 0],
+                  [-slat*clon, -slat*slon, clat],
+                  [clat*clon, clat*slon, slat]])
+    return R @ np.array([dx, dy, dz])
+
+def elevation_from_enu(e, n, u):
+    return np.degrees(np.arctan2(u, np.sqrt(e*e+n*n)))
+
+def kepler_E(M, e, tol=1e-12):
+    E = M
+    for _ in range(20):
+        dE = (M - (E - e*np.sin(E))) / (1 - e*np.cos(E))
+        E += dE
+        if abs(dE) < tol: break
+    return E
+
+def wrap_tk(tk):
+    if tk > 302400: tk -= 604800
+    if tk < -302400: tk += 604800
+    return tk
+
+def satpos_broadcast(t_epoch, eph):
+    A = eph["sqrtA"].item()**2
+    e = eph["Eccentricity"].item()
+    M0 = eph["M0"].item()
+    dN = eph["DeltaN"].item()
+    toe = eph["Toe"].item()
+    omega = eph["omega"].item()
+    Cus,Cuc = eph["Cus"].item(),eph["Cuc"].item()
+    Crs,Crc = eph["Crs"].item(),eph["Crc"].item()
+    Cis,Cic = eph["Cis"].item(),eph["Cic"].item()
+    i0,IDOT = eph["Io"].item(),eph["IDOT"].item()
+    Omega0,OmegaDot = eph["Omega0"].item(),eph["OmegaDot"].item()
+    gps_week = int(eph["GPSWeek"].item())
+
+    gps_epoch = np.datetime64("1980-01-06")
+    toe_dt = gps_epoch + np.timedelta64(gps_week*7,"D") + np.timedelta64(int(toe),"s")
+    tk = float(wrap_tk((t_epoch - toe_dt)/np.timedelta64(1,"s")))
+
+    n0 = np.sqrt(MU/A**3); n=n0+dN; Mk=M0+n*tk
+    Ek=kepler_E(Mk,e)
+    vk=np.arctan2(np.sqrt(1-e**2)*np.sin(Ek),(np.cos(Ek)-e))
+    phi=vk+omega
+    du=Cus*np.sin(2*phi)+Cuc*np.cos(2*phi)
+    dr=Crs*np.sin(2*phi)+Crc*np.cos(2*phi)
+    di=Cis*np.sin(2*phi)+Cic*np.cos(2*phi)
+    u=phi+du; r=A*(1-e*np.cos(Ek))+dr; i=i0+di+IDOT*tk
+    x_orb=r*np.cos(u); y_orb=r*np.sin(u)
+    Omega=Omega0+(OmegaDot-OMEGA_E)*tk-OMEGA_E*toe
+    X=x_orb*np.cos(Omega)-y_orb*np.cos(i)*np.sin(Omega)
+    Y=x_orb*np.sin(Omega)+y_orb*np.cos(i)*np.cos(Omega)
+    Z=y_orb*np.sin(i)
+    return np.array([X,Y,Z])
+
+rows=[]
+sv_list=sorted(set(obs.sv.values)&set(nav.sv.values))
+for t in obs.time.values:
+    nav_time_near=nav.time.sel(time=t,method="nearest")
+    for sv in sv_list:
+        try:
+            eph=nav.sel(sv=sv,time=nav_time_near)
+            if np.isnan(eph["sqrtA"]).item(): continue
+            sat_ecef=satpos_broadcast(t,eph)
+            e,n,u=ecef_to_enu_vector(rx_ecef,sat_ecef,lat,lon)
+            elev=elevation_from_enu(e,n,u)
+            rows.append({"Epoch":pd.to_datetime(str(t)),"Satellite":sv,"Elevation_deg":float(elev)})
+        except Exception:
+            continue
+
+df_elev=pd.DataFrame(rows)
+
+# ----------------------------
+# MERGE TEC + ELEVATION
+# ----------------------------
+df_final = pd.merge(df_tec, df_elev, on=["Epoch","Satellite"], how="left")
+df_final.to_csv(OUT_TEC_CSV, index=False)
+print(f"✅ Final dataset saved with TEC + Elevation → {OUT_TEC_CSV} ({len(df_final)} rows)")
+
+# ----------------------------
+# DCB FUNCTIONS
+# ----------------------------
+def connect_ftp():
+    ftp = FTP(FTP_HOST)
+    ftp.login()
+    return ftp
+
+def download_month_dcb(month):
+    ftp = connect_ftp()
+    try:
+        ftp.cwd(FTP_DIR)
+        all_files = ftp.nlst()
+        month_str = f"{month:02d}"
+        search_pattern = f"98{month_str}"
+
+        matched_files = [
+            f for f in all_files
+            if (search_pattern in f and f.endswith(".DCB.Z")
+                and ("P1C1" in f or "P1P2" in f))
+        ]
+
+        local_files = []
+        for fname in matched_files:
+            local_path = os.path.join(SAVE_DIR, fname)
+            if not os.path.exists(local_path):
+                print(f"[Download] {fname}")
+                with open(local_path, "wb") as f:
+                    ftp.retrbinary(f"RETR {fname}", f.write)
+            local_files.append(local_path)
+        return local_files
+    finally:
+        ftp.quit()
+
+def decompress_z_file(zfile):
+    with open(zfile, 'rb') as f_in:
+        decompressed_data = unlzw(f_in.read())
+    output_file = zfile[:-2]  # remove .Z
+    with open(output_file, 'wb') as f_out:
+        f_out.write(decompressed_data)
+    return output_file
+
+def load_dcb_file(file_path):
+    dcb_values = {}
+    with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            if not line.startswith("G"):
+                continue
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                prn = parts[0]
+                try:
+                    value = float(parts[1])
+                    dcb_values[prn] = value
+                except ValueError:
+                    continue
+    return dcb_values
+
+def get_dcb_biases(month):
+    files = download_month_dcb(month)
+    decompressed = [decompress_z_file(f) for f in files]
+
+    p1c1_file = next((f for f in decompressed if "P1C1" in f), None)
+    p1p2_file = next((f for f in decompressed if "P1P2" in f), None)
+    if not (p1c1_file and p1p2_file):
+        print(f"⚠️ Missing DCB files for month {month}")
+        return {}
+
+    p1c1_biases = load_dcb_file(p1c1_file)
+    p1p2_biases = load_dcb_file(p1p2_file)
+
+    dcb_total = {}
+    for prn in set(p1c1_biases) & set(p1p2_biases):
+        dcb_total[prn] = p1c1_biases[prn] + p1p2_biases[prn]
+    return dcb_total
+
+# ----------------------------
+# USE DOY → MONTH
+# ----------------------------
+rinex_name = os.path.basename(OBS_FILE)
+doy_match = re.search(r"\d{3}", rinex_name)
+if not doy_match:
+    raise ValueError("Could not extract DOY from RINEX filename!")
+
+doy = int(doy_match.group())
+month = datetime(1998, 1, 1) + pd.to_timedelta(doy - 1, unit="D")
+month_num = month.month
+print(f"📅 DOY {doy} → Month {month_num}")
+
+# ----------------------------
+# GET DCB VALUES
+# ----------------------------
+dcb_total = get_dcb_biases(month_num)
+
+# ----------------------------
+# MERGE DCB INTO TEC DATA
+# ----------------------------
+df_final["DCB_ns"] = df_final["Satellite"].map(dcb_total)
+df_final["TECp_minus_median_DCB"] = df_final["TECp_minus_median"] - df_final["DCB_ns"]
+
+OUT_TEC_DCB_CSV = OUT_TEC_CSV.replace(".csv", "_withDCB.csv")
+df_final.to_csv(OUT_TEC_DCB_CSV, index=False)
+print(f"✅ Final dataset saved with DCB correction → {OUT_TEC_DCB_CSV}")
+
+# ----------------------------
+# PLOT 1: TECp_minus_median_DCB (Elevation >= 20°)
+# ----------------------------
+df_plot = df_final[df_final["Elevation_deg"] >= 20]
+df_avg = df_plot.groupby("Epoch")["TECp_minus_median_DCB"].mean().reset_index()
+
+plt.figure(figsize=(12, 6))
+
+# Convert Epoch to UT hours
+df_avg["UT_hour"] = df_avg["Epoch"].dt.hour + df_avg["Epoch"].dt.minute/60 + df_avg["Epoch"].dt.second/3600
+
+plt.scatter(df_avg["UT_hour"], df_avg["TECp_minus_median_DCB"], 
+            s=25, color="black", marker="o", label="Average")
+
+ax = plt.gca()
+ax.set_xlim(0, 24)  # UT 0–24h
+ax.set_xticks(range(0, 25, 2))  # tick every 2 hours
+ax.set_ylim(-25, 75)
+ax.yaxis.set_major_locator(MultipleLocator(25))
+ax.tick_params(axis='y', colors='red')
+ax.spines['left'].set_color('red')
+
+plt.ylabel("TEC units", color='red')
+plt.xlabel("UT (hours)")
+plt.title("Average TECp Minus Median - DCB (Elevation ≥ 20°)")
+plt.grid(True)
+plt.legend(loc="upper right", fontsize="small")
+plt.tight_layout()
+plt.savefig(OUT_PLOT, dpi=300)
+plt.show()
+
+print(f"📊 Plot saved to: {OUT_PLOT}")
+
+# ----------------------------
+# VTEC CALCULATION
+# ----------------------------
+Re = 6378.0  # Earth radius in km
+Hipp = 350.0 # Ionospheric pierce point height in km
+
+def mapping_function(E_deg):
+    E = np.radians(E_deg)
+    arg = (Re * np.cos(E)) / (Re + Hipp)
+    se = np.sqrt(1 - arg**2)
+    return se
+
+df_final["S_E"] = df_final["Elevation_deg"].apply(lambda e: mapping_function(e) if pd.notna(e) and e > 0 else np.nan)
+df_final["VTEC"] = df_final["TECp_minus_median_DCB"] * df_final["S_E"]
+
+OUT_TEC_VTEC_CSV = OUT_TEC_DCB_CSV.replace(".csv", "_withVTEC.csv")
+df_final.to_csv(OUT_TEC_VTEC_CSV, index=False)
+print(f"✅ Final dataset saved with VTEC → {OUT_TEC_VTEC_CSV}")
+
+# ----------------------------
+# PLOT 2: Average VTEC (Elevation >= 20°)
+# ----------------------------
+df_plot_vtec = df_final[df_final["Elevation_deg"] >= 20]
+df_avg_vtec = df_plot_vtec.groupby("Epoch")["VTEC"].mean().reset_index()
+
+plt.figure(figsize=(12, 6))
+
+# Convert Epoch to UT hours
+df_avg_vtec["UT_hour"] = df_avg_vtec["Epoch"].dt.hour + df_avg_vtec["Epoch"].dt.minute/60 + df_avg_vtec["Epoch"].dt.second/3600
+
+plt.scatter(df_avg_vtec["UT_hour"], df_avg_vtec["VTEC"], 
+            s=25, color="blue", marker="o", label="Average VTEC")
+
+ax = plt.gca()
+ax.set_xlim(0, 24)  # UT 0–24h
+ax.set_xticks(range(0, 25, 2))  # tick every 2 hours
+ax.set_ylim(-25, 75)
+ax.yaxis.set_major_locator(MultipleLocator(25))
+
+plt.ylabel("VTEC (TECU)", color='blue')
+plt.xlabel("UT (hours)")
+plt.title("Average VTEC (Elevation ≥ 20°)")
+
+plt.grid(True)
+plt.legend(loc="upper right", fontsize="small")
+plt.tight_layout()
+OUT_PLOT_VTEC = OUT_PLOT.replace(".png", "_VTEC.png")
+plt.savefig(OUT_PLOT_VTEC, dpi=300)
+plt.show()
+print(f"📊 VTEC plot saved to: {OUT_PLOT_VTEC}")

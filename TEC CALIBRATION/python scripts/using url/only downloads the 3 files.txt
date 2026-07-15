@@ -1,0 +1,142 @@
+import os
+import requests
+from bs4 import BeautifulSoup
+from ftplib import FTP
+
+# === CONFIG ===
+NAV_URL = "http://garner.ucsd.edu/pub/nav/1998/023/"       # Navigation RINEX URL (DOY 23)
+OBS_URL = "http://garner.ucsd.edu/pub/rinex/1998/023/"     # Observation RINEX URL (DOY 23)
+FTP_HOST = "ftp.aiub.unibe.ch"
+FTP_DIR = "/CODE/1997"
+
+SAVE_DIR = r"C:\Users\pc\Desktop\calib"
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+SAVE_BIAS_DIR = os.path.join(SAVE_DIR, "bias")
+os.makedirs(SAVE_BIAS_DIR, exist_ok=True)
+
+num_file = 1  # Max number of obs+nav pairs to download
+
+# === HELPERS ===
+def list_rinex_files(base_url):
+    try:
+        r = requests.get(base_url)
+        r.raise_for_status()
+        soup = BeautifulSoup(r.text, "html.parser")
+        return [a["href"] for a in soup.find_all("a", href=True) if a["href"].endswith(".Z")]
+    except Exception as e:
+        print(f"[ERROR] List failed for {base_url}: {e}")
+        return []
+
+def download_file(url, save_dir):
+    fname = url.split("/")[-1]
+    path = os.path.join(save_dir, fname)
+    if os.path.exists(path):
+        print(f"[Skip] {fname} exists")
+        return False
+    try:
+        with requests.get(url, stream=True) as r:
+            r.raise_for_status()
+            with open(path, "wb") as f:
+                for chunk in r.iter_content(8192):
+                    f.write(chunk)
+        print(f"[OK] Downloaded {fname}")
+        return True
+    except Exception as e:
+        print(f"[ERROR] {fname}: {e}")
+        return False
+
+def extract_prefix(fname):
+    return fname[:-3]  # Remove extensions like 'd.Z', 'n.Z'
+
+def connect_ftp():
+    ftp = FTP(FTP_HOST)
+    ftp.login()  # anonymous login
+    return ftp
+
+def download_bias_files_for_1997():
+    ftp = connect_ftp()
+    downloaded_count = 0
+    try:
+        ftp.cwd(FTP_DIR)
+        all_files = ftp.nlst()
+
+        for month in range(1, 13):
+            month_str = f"{month:02d}"        # '01' to '12'
+            search_pattern = f"97{month_str}" # '9701', '9702', ..., '9712'
+
+            matched_files = [
+                f for f in all_files
+                if (
+                    search_pattern in f and
+                    f.endswith(".DCB.Z") and
+                    "RINEX.DCB.Z" not in f and
+                    "ALL.DCB.Z" not in f
+                )
+            ]
+
+            if not matched_files:
+                print(f"[{month_str}] No bias files found.")
+                continue
+
+            for fname in matched_files:
+                local_path = os.path.join(SAVE_BIAS_DIR, fname)
+                if os.path.exists(local_path):
+                    print(f"[Skip] {fname} already downloaded.")
+                    continue
+
+                print(f"[Download] {fname}")
+                with open(local_path, "wb") as f:
+                    ftp.retrbinary(f"RETR {fname}", f.write)
+                downloaded_count += 1
+
+    except Exception as e:
+        print(f"[Error] {e}")
+    finally:
+        ftp.quit()
+        print("\nAll done downloading bias files.")
+    return downloaded_count
+
+# === MAIN ===
+def main():
+    print("Fetching RINEX file lists…")
+    obs = list_rinex_files(OBS_URL)
+    nav = list_rinex_files(NAV_URL)
+
+    if not obs:
+        print(f"[WARN] No observation files in {OBS_URL}")
+    if not nav:
+        print(f"[WARN] No navigation files in {NAV_URL}")
+
+    obs = [f for f in obs if f.endswith("d.Z")]
+    nav = [f for f in nav if f.endswith("n.Z")]
+
+    obs_pref = {extract_prefix(f) for f in obs}
+    nav_pref = {extract_prefix(f) for f in nav}
+    common = sorted(obs_pref & nav_pref)
+
+    print(f"\n✅ Matching observation+navigation prefixes count: {len(common)}")
+
+    downloaded_count = 0
+    pairs_downloaded = 0
+
+    for prefix in common:
+        if pairs_downloaded >= num_file:
+            break
+        obs_fname = next(f for f in obs if extract_prefix(f) == prefix)
+        nav_fname = next(f for f in nav if extract_prefix(f) == prefix)
+
+        downloaded_obs = download_file(OBS_URL + obs_fname, SAVE_DIR)
+        downloaded_nav = download_file(NAV_URL + nav_fname, SAVE_DIR)
+
+        if downloaded_obs or downloaded_nav:
+            pairs_downloaded += 1
+            downloaded_count += int(downloaded_obs) + int(downloaded_nav)
+
+    print(f"\nTotal RINEX files downloaded: {downloaded_count} (from {pairs_downloaded} pairs)")
+
+    bias_downloaded = download_bias_files_for_1997()
+    print(f"Total bias files downloaded: {bias_downloaded}")
+
+if __name__ == "__main__":
+    main()

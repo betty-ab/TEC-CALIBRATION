@@ -1,0 +1,122 @@
+import os
+from ftplib import FTP
+from unlzw3 import unlzw
+
+# === Config ===
+FTP_HOST = "ftp.aiub.unibe.ch"
+FTP_DIR = "/CODE/1998"
+SAVE_DIR = r"C:\Users\pc\Desktop\CODE_bias"
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+# === FTP Functions ===
+def connect_ftp():
+    ftp = FTP(FTP_HOST)
+    ftp.login()
+    return ftp
+
+def download_bias_files_for_month(month):
+    ftp = connect_ftp()
+    try:
+        ftp.cwd(FTP_DIR)
+        all_files = ftp.nlst()
+        month_str = f"{month:02d}"
+        search_pattern = f"98{month_str}"
+
+        matched_files = [
+            f for f in all_files
+            if (
+                search_pattern in f and
+                f.endswith(".DCB.Z") and
+                "RINEX.DCB.Z" not in f and
+                "ALL.DCB.Z" not in f
+            )
+        ]
+
+        downloaded_files = []
+        for fname in matched_files:
+            local_path = os.path.join(SAVE_DIR, fname)
+            if os.path.exists(local_path):
+                print(f"[Skip] {fname} already downloaded.")
+            else:
+                print(f"[Download] {fname}")
+                with open(local_path, "wb") as f:
+                    ftp.retrbinary(f"RETR {fname}", f.write)
+            downloaded_files.append(local_path)
+        return downloaded_files
+
+    except Exception as e:
+        print(f"[Error] {e}")
+        return []
+    finally:
+        ftp.quit()
+
+# === Decompression ===
+def decompress_z_files(files):
+    decompressed_files = []
+    for zfile in files:
+        if not os.path.exists(zfile):
+            print(f"[Missing] {zfile}")
+            continue
+        try:
+            with open(zfile, 'rb') as f_in:
+                decompressed_data = unlzw(f_in.read())
+            output_file = zfile[:-2]  # remove .Z
+            with open(output_file, 'wb') as f_out:
+                f_out.write(decompressed_data)
+            print(f"[Decompressed] {output_file}")
+            decompressed_files.append(output_file)
+        except Exception as e:
+            print(f"[Decompress Error] {zfile}: {e}")
+    return decompressed_files
+
+# === Parsing & Computation ===
+def compute_dcbr_plus_dcbs(p1c1_file, p1p2_file):
+    def load_dcb_file(file_path):
+        dcb_values = {}
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if not line.startswith("G"):
+                    continue
+                parts = line.strip().split()
+                if len(parts) >= 2:
+                    prn = parts[0]
+                    try:
+                        value = float(parts[1])
+                        dcb_values[prn] = value
+                    except ValueError:
+                        continue
+        return dcb_values
+
+    p1c1_biases = load_dcb_file(p1c1_file)
+    p1p2_biases = load_dcb_file(p1p2_file)
+
+    print("\n[DCBr + DCBs Results]")
+    all_prns = set(p1c1_biases.keys()) & set(p1p2_biases.keys())  # common PRNs
+
+    if not all_prns:
+        print("⚠️ No common satellites found.")
+        return
+
+    for prn in sorted(all_prns):
+        total_bias = p1c1_biases[prn] + p1p2_biases[prn]
+        print(f"{prn}: {p1c1_biases[prn]:>6.3f} + {p1p2_biases[prn]:>6.3f} = {total_bias:>7.3f} ns")
+
+# === Main Loop (Months 1–12) ===
+if __name__ == "__main__":
+    for month in range(1, 13):
+        print(f"\n📅 Processing Month: {month:02d}")
+        downloaded = download_bias_files_for_month(month)
+        if not downloaded:
+            print(f"[Skip] No valid .DCB.Z files for month {month:02d}")
+            continue
+
+        decompressed = decompress_z_files(downloaded)
+
+        # Get matching P1C1 and P1P2 files
+        p1c1_file = next((f for f in decompressed if "P1C1" in f), None)
+        p1p2_file = next((f for f in decompressed if "P1P2" in f), None)
+
+        if p1c1_file and p1p2_file:
+            compute_dcbr_plus_dcbs(p1c1_file, p1p2_file)
+        else:
+            print(f"[Warning] Missing P1C1 or P1P2 file for month {month:02d}")

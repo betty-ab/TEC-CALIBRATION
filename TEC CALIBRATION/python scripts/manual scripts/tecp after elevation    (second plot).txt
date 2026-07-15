@@ -1,0 +1,204 @@
+import georinex as gr
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import os
+from matplotlib.ticker import MultipleLocator
+
+# ----------------------------
+# FILE PATHS
+# ----------------------------
+OBS_FILE = r"C:/Users/pc/Desktop/rinex/algo0100.98o"
+NAV_FILE = r"C:/Users/pc/Desktop/rinex/algo0100.98n"
+OUT_TEC_CSV  = r"C:/Users/pc/Desktop/rinex_observations_algo_withnnnn_elevation.csv"
+OUT_PLOT     = r"C:/Users/pc/Desktop/rinex_TECp_minus_mediansssss_dots.png"
+
+# ----------------------------
+# LOAD DATA
+# ----------------------------
+print(f"📂 Reading Obs: {OBS_FILE}")
+obs = gr.load(OBS_FILE)
+print(f"📂 Reading Nav: {NAV_FILE}")
+nav = gr.load(NAV_FILE)
+
+available_obs = list(obs.data_vars)
+print("🛰 Available Obs Types:", available_obs)
+
+# ----------------------------
+# TECp CALCULATION
+# ----------------------------
+lambda_L1 = 0.190293672798
+lambda_L2 = 0.244210213424
+target_obs = ['L1', 'L2', 'P1', 'P2', 'C1']
+
+if not {'L1','L2'}.issubset(available_obs):
+    raise ValueError("⚠️ Missing L1 or L2")
+
+obs_dict = {o: obs[o].values for o in target_obs if o in available_obs}
+time_vals = obs.time.values
+sat_vals  = obs.sv.values
+
+L1_m = obs_dict['L1'] * lambda_L1
+L2_m = obs_dict['L2'] * lambda_L2
+TECp_all = 9.52 * (L1_m - L2_m)
+
+records = []
+for i, t in enumerate(time_vals):
+    for j, sv in enumerate(sat_vals):
+        if np.isnan(obs_dict['L1'][i, j]) or np.isnan(obs_dict['L2'][i, j]):
+            continue
+        rec = {"Epoch": pd.to_datetime(t), "Satellite": sv}
+        for o in obs_dict:
+            val = obs_dict[o][i, j]
+            if not np.isnan(val):
+                rec[o] = val
+        rec["TECp"] = TECp_all[i, j]
+        records.append(rec)
+
+df_tec = pd.DataFrame.from_records(records).sort_values(["Satellite","Epoch"]).reset_index(drop=True)
+median_map = df_tec.groupby("Satellite")["TECp"].median().to_dict()
+df_tec["Median_TECp"] = df_tec["Satellite"].map(median_map)
+df_tec["TECp_minus_median"] = df_tec["TECp"] - df_tec["Median_TECp"]
+
+# ----------------------------
+# ELEVATION ANGLES
+# ----------------------------
+rx_ecef = np.array(obs.attrs["position"], dtype=float)
+lat_deg, lon_deg, rx_h = obs.attrs["position_geodetic"]
+lat, lon = np.radians(float(lat_deg)), np.radians(float(lon_deg))
+
+MU = 3.986005e14
+OMEGA_E = 7.2921151467e-5
+
+def ecef_to_enu_vector(rx_ecef, sat_ecef, lat, lon):
+    dx, dy, dz = sat_ecef - rx_ecef
+    slat, clat = np.sin(lat), np.cos(lat)
+    slon, clon = np.sin(lon), np.cos(lon)
+    R = np.array([[-slon, clon, 0],
+                  [-slat*clon, -slat*slon, clat],
+                  [clat*clon, clat*slon, slat]])
+    return R @ np.array([dx, dy, dz])
+
+def elevation_from_enu(e, n, u):
+    return np.degrees(np.arctan2(u, np.sqrt(e*e+n*n)))
+
+def kepler_E(M, e, tol=1e-12):
+    E = M
+    for _ in range(20):
+        dE = (M - (E - e*np.sin(E))) / (1 - e*np.cos(E))
+        E += dE
+        if abs(dE) < tol: break
+    return E
+
+def wrap_tk(tk):
+    if tk > 302400: tk -= 604800
+    if tk < -302400: tk += 604800
+    return tk
+
+def satpos_broadcast(t_epoch, eph):
+    A = eph["sqrtA"].item()**2
+    e = eph["Eccentricity"].item()
+    M0 = eph["M0"].item()
+    dN = eph["DeltaN"].item()
+    toe = eph["Toe"].item()
+    omega = eph["omega"].item()
+    Cus,Cuc = eph["Cus"].item(),eph["Cuc"].item()
+    Crs,Crc = eph["Crs"].item(),eph["Crc"].item()
+    Cis,Cic = eph["Cis"].item(),eph["Cic"].item()
+    i0,IDOT = eph["Io"].item(),eph["IDOT"].item()
+    Omega0,OmegaDot = eph["Omega0"].item(),eph["OmegaDot"].item()
+    gps_week = int(eph["GPSWeek"].item())
+
+    gps_epoch = np.datetime64("1980-01-06")
+    toe_dt = gps_epoch + np.timedelta64(gps_week*7,"D") + np.timedelta64(int(toe),"s")
+    tk = float(wrap_tk((t_epoch - toe_dt)/np.timedelta64(1,"s")))
+
+    n0 = np.sqrt(MU/A**3); n=n0+dN; Mk=M0+n*tk
+    Ek=kepler_E(Mk,e)
+    vk=np.arctan2(np.sqrt(1-e**2)*np.sin(Ek),(np.cos(Ek)-e))
+    phi=vk+omega
+    du=Cus*np.sin(2*phi)+Cuc*np.cos(2*phi)
+    dr=Crs*np.sin(2*phi)+Crc*np.cos(2*phi)
+    di=Cis*np.sin(2*phi)+Cic*np.cos(2*phi)
+    u=phi+du; r=A*(1-e*np.cos(Ek))+dr; i=i0+di+IDOT*tk
+    x_orb=r*np.cos(u); y_orb=r*np.sin(u)
+    Omega=Omega0+(OmegaDot-OMEGA_E)*tk-OMEGA_E*toe
+    X=x_orb*np.cos(Omega)-y_orb*np.cos(i)*np.sin(Omega)
+    Y=x_orb*np.sin(Omega)+y_orb*np.cos(i)*np.cos(Omega)
+    Z=y_orb*np.sin(i)
+    return np.array([X,Y,Z])
+
+rows=[]
+sv_list=sorted(set(obs.sv.values)&set(nav.sv.values))
+for t in obs.time.values:
+    nav_time_near=nav.time.sel(time=t,method="nearest")
+    for sv in sv_list:
+        try:
+            eph=nav.sel(sv=sv,time=nav_time_near)
+            if np.isnan(eph["sqrtA"]).item(): continue
+            sat_ecef=satpos_broadcast(t,eph)
+            e,n,u=ecef_to_enu_vector(rx_ecef,sat_ecef,lat,lon)
+            elev=elevation_from_enu(e,n,u)
+            rows.append({"Epoch":pd.to_datetime(str(t)),"Satellite":sv,"Elevation_deg":float(elev)})
+        except Exception:
+            continue
+
+df_elev=pd.DataFrame(rows)
+
+# ----------------------------
+# MERGE TEC + ELEVATION
+# ----------------------------
+df_final = pd.merge(df_tec, df_elev, on=["Epoch","Satellite"], how="left")
+
+df_final.to_csv(OUT_TEC_CSV, index=False)
+print(f"✅ Final dataset saved with TEC + Elevation → {OUT_TEC_CSV} ({len(df_final)} rows)")
+ # ----------------------------
+# PLOT: TECp_minus_median (only if Elevation >= 20°)
+# ----------------------------
+
+
+# ----------------------------
+# PLOT: TECp_minus_median (only if Elevation >= 20°)
+# ----------------------------
+
+
+# ----------------------------
+# PLOT: TECp_minus_median (only if Elevation >= 20°)
+# ----------------------------
+# ----------------------------
+# PLOT: Average TECp_minus_median across satellites (Elevation >= 20°)
+# ----------------------------
+df_plot = df_final[df_final["Elevation_deg"] >= 20]
+
+# Average across satellites per epoch
+df_avg = df_plot.groupby("Epoch")["TECp_minus_median"].mean().reset_index()
+
+plt.figure(figsize=(12, 6))
+
+# Scatter dots for averaged value
+plt.scatter(
+    df_avg["Epoch"],
+    df_avg["TECp_minus_median"],
+    s=25,
+    color="black",
+    marker="o",
+    label="Average"
+)
+
+ax = plt.gca()
+ax.set_ylim(-25, 75)  # Y-axis range
+ax.yaxis.set_major_locator(MultipleLocator(25))  # Y-axis tick interval
+ax.tick_params(axis='y', colors='red')  # Y-axis tick color
+ax.spines['left'].set_color('red')  # Y-axis line color
+plt.ylabel("TEC units", color='red')  # Y-axis label
+
+plt.xlabel("Epoch (Time)")
+plt.title("Average TECp Minus Median (Elevation ≥ 20°)")
+plt.grid(True)
+plt.legend(loc="upper right", fontsize="small")
+plt.tight_layout()
+
+plt.savefig(OUT_PLOT, dpi=300)
+plt.show()
+
+print(f"📊 Plot saved to: {OUT_PLOT}")

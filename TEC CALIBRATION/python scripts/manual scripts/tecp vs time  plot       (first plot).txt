@@ -1,0 +1,101 @@
+import georinex as gr
+import pandas as pd
+import numpy as np
+import os
+
+# === CONFIG ===
+rinex_path = r"C:/Users/pc/Desktop/rinex/algo0100.98o"
+output_csv = r"C:/Users/pc/Desktop/rinex_observations_algo_median_plotss_diff.csv"
+target_observables = ['L1', 'L2', 'P1', 'P2',  'C1']
+
+# === L1 and L2 wavelengths (m) ===
+lambda_L1 = 0.190293672798
+lambda_L2 = 0.244210213424
+
+pd.set_option('display.float_format', '{:.3f}'.format)
+
+# === FILE CHECK ===
+if not os.path.exists(rinex_path):
+    raise FileNotFoundError(f"❌ File not found: {rinex_path}")
+print(f"✅ File found, size = {os.path.getsize(rinex_path)/1024:.1f} KB")
+
+# === LOAD FILE ===
+print(f"📂 Reading from: {rinex_path}")
+obs = gr.load(rinex_path)
+available_obs = list(obs.data_vars)
+print(f"🛰 Available Observation Types: {available_obs}")
+print(f"📅 Total epochs: {len(obs.time)}, Satellites: {len(obs.sv)}")
+
+# === CHECK L1 & L2 ===
+if not {'L1', 'L2'}.issubset(set(available_obs)):
+    raise ValueError("⚠️ L1 or L2 missing – cannot compute TECp.")
+
+# === SELECT OBSERVABLES ===
+selected_obs = [o for o in target_observables if o in available_obs]
+obs_dict = {o: obs[o].values for o in selected_obs}
+
+time_vals = obs.time.values
+sat_vals = obs.sv.values
+
+# === CALCULATE TECp ===
+L1_m = obs_dict['L1'] * lambda_L1
+L2_m = obs_dict['L2'] * lambda_L2
+TECp_all = 9.52 * (L1_m - L2_m)
+
+# === BUILD DATAFRAME ===
+records = []
+for i, t in enumerate(time_vals):
+    for j, sv in enumerate(sat_vals):
+        if np.isnan(obs_dict['L1'][i, j]) or np.isnan(obs_dict['L2'][i, j]):
+            continue
+        record = {'Epoch': pd.to_datetime(t), 'Satellite': sv}
+        for o in selected_obs:
+            val = obs_dict[o][i, j]
+            if not np.isnan(val):
+                record[o] = val
+        record['TECp'] = TECp_all[i, j]
+        records.append(record)
+
+df = pd.DataFrame.from_records(records)
+
+# === SORT DATA ===
+df = df.sort_values(by=['Satellite', 'Epoch']).reset_index(drop=True)
+
+# === CALCULATE MEDIAN PER SATELLITE AND ADD TO EACH ROW ===
+median_map = df.groupby("Satellite")["TECp"].median().to_dict()
+df["Median_TECp"] = df["Satellite"].map(median_map)
+
+# === ADD DIFFERENCE COLUMN (TECp - Median_TECp) ===
+df["TECp_minus_median"] = df["TECp"] - df["Median_TECp"]
+
+# === SAVE ===
+df.to_csv(output_csv, index=False)
+print(f"💾 Saved {len(df):,} rows (with median & diff) to: {output_csv}")
+import matplotlib.pyplot as plt
+
+# === PLOT: Epoch vs TECp_minus_median ===
+# === PLOT: Epoch vs TECp_minus_median ===
+plt.figure(figsize=(12, 6))
+
+for sat, sat_data in df.groupby("Satellite"):
+    plt.scatter(
+        sat_data["Epoch"],
+        sat_data["TECp_minus_median"],
+        s=10,               # dot size
+        label=sat
+    )
+
+plt.xlabel("Epoch (Time)")
+plt.ylabel("TECp - Median (TECu)")
+plt.title("TECp Minus Median per Satellite (Dots Only)")
+plt.grid(True)
+plt.legend(loc="upper right", fontsize="small", ncol=2)
+plt.tight_layout()
+
+# Save plot image
+plot_path = r"C:/Users/pc/Desktop/rinex_TECp_minus_median_dots.png"
+plt.savefig(plot_path, dpi=300)
+plt.show()
+
+print(f"📊 Plot saved to: {plot_path}")
+
